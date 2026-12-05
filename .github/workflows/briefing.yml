@@ -13,13 +13,7 @@ name: Daily Market News Digest
 #   MARKETAUX_API_KEY
 
 on:
-  schedule:
-    # ── Hora Madrid verano (CEST = UTC+2) ────────────────────────────────────
-    - cron: '30 5 * * 1-5'   # 07:30 Madrid — apertura mercados europeos
-    - cron: '30 13 * * 1-5'  # 15:30 Madrid — cierre europeo / apertura NY
-    # ── Hora Madrid invierno (CET = UTC+1) — descomenta y comenta las de arriba:
-    # - cron: '30 6 * * 1-5'
-    # - cron: '30 14 * * 1-5'
+  # La programación (07:30 y 15:30 Madrid, L–V) la lanza el Worker de Cloudflare.
   workflow_dispatch:
 
 permissions:
