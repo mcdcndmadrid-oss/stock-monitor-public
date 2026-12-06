@@ -27,7 +27,8 @@ MAX_ALERTS_LOG = 200
 MAX_SWING_HISTORY_DAYS = 250
 NEWS_LOOKBACK_HOURS = 24
 URGENT_NEWS_LOOKBACK_MINUTES = 20
-URGENT_NEWS_INTERVAL_MINUTES = 15
+URGENT_NEWS_INTERVAL_MINUTES = 30
+URGENT_NEWS_MIN_INTERVAL_MINUTES = 30   # mínimo forzado: protege el cupo diario de Marketaux (100/día en plan gratuito)
 MAX_URGENT_NEWS_SEEN = 300
 URGENT_NEWS_KEYWORDS: dict[str, int] = {
     # Resultados / guidance
@@ -290,6 +291,7 @@ def get_ticker_data(ticker_config, thresholds: dict, fx_cache: dict) -> dict | N
         highs_hist  = None
         lows_hist   = None
         rows_hist   = None   # rows con fecha+open para historial de velas del gráfico EMA
+        quote_info  = None   # datos del día de Twelve Data (para actualizar el histórico en caché)
 
         if is_yahoo_ticker(ticker_sym):
             # Acciones europeas: Yahoo Finance directo
@@ -320,6 +322,13 @@ def get_ticker_data(ticker_config, thresholds: dict, fx_cache: dict) -> dict | N
             week52_low  = float(w52["low"])  if w52.get("low")  else None
             name        = quote.get("name", ticker_sym)
             currency    = quote.get("currency", "USD")
+            def _f(v):
+                try:
+                    return float(v) if v not in (None, "") else None
+                except (TypeError, ValueError):
+                    return None
+            quote_info = {"date": str(quote.get("datetime") or "")[:10], "open": _f(quote.get("open")),
+                          "high": _f(quote.get("high")), "low": _f(quote.get("low"))}
             # closes_hist para TD se obtiene en enrich_with_technical_indicators()
 
         # RSI y MAs se calculan en enrich_with_technical_indicators() ANTES de evaluate_triggers()
@@ -380,6 +389,7 @@ def get_ticker_data(ticker_config, thresholds: dict, fx_cache: dict) -> dict | N
             "_highs":  highs_hist,
             "_lows":   lows_hist,
             "_rows":   rows_hist,
+            "_quote":  quote_info,
         }
 
         return data
@@ -389,7 +399,46 @@ def get_ticker_data(ticker_config, thresholds: dict, fx_cache: dict) -> dict | N
         return None
 
 
-def enrich_with_technical_indicators(data: dict) -> None:
+MIN_CACHED_CANDLES = 60
+
+
+def _load_cached_history(data: dict, swing_history: dict) -> bool:
+    """Reutiliza el histórico diario de Twelve Data guardado hoy en swing_history.json.
+
+    El histórico solo cambia al cierre de cada sesión, así que se descarga una vez al día por valor
+    (ahorra ~6 créditos por ejecución). En cada ejecución se actualiza la vela de hoy con la
+    cotización actual: si la sesión de hoy aún no está en la caché, se añade como vela nueva.
+    """
+    ticker = data["ticker"]
+    entry = (swing_history.get("tickers") or {}).get(ticker) or {}
+    today = datetime.now(timezone.utc).strftime("%Y-%m-%d")
+    rows = entry.get("history") or []
+    if entry.get("td_fetched_date") != today or len(rows) < MIN_CACHED_CANDLES:
+        return False
+    try:
+        rows = [dict(r) for r in rows if r.get("close") is not None and r.get("high") is not None and r.get("low") is not None]
+        cur = float(data["current"])
+        q = data.get("_quote") or {}
+        qdate = q.get("date") or ""
+        last = rows[-1]
+        if qdate and qdate > last.get("date", ""):
+            rows.append({"date": qdate, "open": q.get("open") or cur, "high": max(q.get("high") or cur, cur),
+                         "low": min(q.get("low") or cur, cur), "close": cur, "volume": int(data.get("volume") or 0)})
+        else:                                   # misma sesión: solo cambian cierre provisional, máximo y mínimo
+            last["close"] = cur
+            last["high"] = max(float(last["high"]), q.get("high") or cur, cur)
+            last["low"] = min(float(last["low"]), q.get("low") or cur, cur)
+        data["_closes"] = [float(r["close"]) for r in rows]
+        data["_highs"]  = [float(r["high"])  for r in rows]
+        data["_lows"]   = [float(r["low"])   for r in rows]
+        data["history"] = build_swing_history(rows, limit=MAX_SWING_HISTORY_DAYS)
+        return True
+    except Exception as e:
+        print(f"[WARN] Cached history unusable for {ticker}: {e}")
+        return False
+
+
+def enrich_with_technical_indicators(data: dict, swing_history: dict | None = None) -> None:
     """Calcula RSI, MA20, MA50, EMA20, EMA50 y ATR in-place en data antes de evaluate_triggers().
 
     Reutiliza closes/highs/lows de Yahoo si están disponibles; si no, pide
@@ -399,6 +448,9 @@ def enrich_with_technical_indicators(data: dict) -> None:
     closes = data.get("_closes")
     highs  = data.get("_highs")
     lows   = data.get("_lows")
+
+    if not closes and swing_history is not None and _load_cached_history(data, swing_history):
+        closes, highs, lows = data["_closes"], data["_highs"], data["_lows"]
 
     if not closes:
         try:
@@ -418,6 +470,7 @@ def enrich_with_technical_indicators(data: dict) -> None:
             data["_lows"]   = lows
             # Historial de velas para el gráfico EMA (Twelve Data tiene fecha en "datetime")
             data["history"] = build_swing_history(valid, limit=MAX_SWING_HISTORY_DAYS)
+            data["_td_fetched"] = datetime.now(timezone.utc).strftime("%Y-%m-%d")   # marca: histórico bajado hoy
         except Exception as e:
             print(f"[WARN] Historical prices fetch failed for {ticker}: {e}")
             return
@@ -671,13 +724,14 @@ def check_urgent_news(config: dict, portfolio_state: dict, alerts_log: list) -> 
         return
 
     now = datetime.now(timezone.utc)
-    interval_minutes = int(portfolio_state.get("urgent_news_interval_minutes", URGENT_NEWS_INTERVAL_MINUTES))
+    interval_minutes = max(URGENT_NEWS_MIN_INTERVAL_MINUTES,
+                           int(portfolio_state.get("urgent_news_interval_minutes", URGENT_NEWS_INTERVAL_MINUTES)))
     last_check = portfolio_state.get("last_urgent_news_check")
 
     if last_check:
         try:
             last_dt = datetime.fromisoformat(last_check)
-            if (now - last_dt).total_seconds() < interval_minutes * 60:
+            if (now - last_dt).total_seconds() < interval_minutes * 60 - 120:   # 2 min de tolerancia entre ejecuciones
                 print("[URGENT] Skipping urgent news check; interval not elapsed")
                 return
         except ValueError:
@@ -691,7 +745,9 @@ def check_urgent_news(config: dict, portfolio_state: dict, alerts_log: list) -> 
     for item in config.get("watchlist", []):
         tickers.append(item["ticker"] if isinstance(item, dict) else item)
 
-    lookback_minutes = int(portfolio_state.get("urgent_news_lookback_minutes", URGENT_NEWS_LOOKBACK_MINUTES))
+    # La ventana debe cubrir el intervalo entero (+5 min) o se perderían noticias entre consultas
+    lookback_minutes = max(int(portfolio_state.get("urgent_news_lookback_minutes", URGENT_NEWS_LOOKBACK_MINUTES)),
+                           interval_minutes + 5)
     articles = get_urgent_news_for_all_tickers(tickers, lookback_minutes=lookback_minutes)
 
     portfolio_state["last_urgent_news_check"] = now.isoformat()
@@ -1193,6 +1249,8 @@ def merge_swing_history(
     entry["last_seen_in_config"] = now
     entry["last_updated"]        = now
     entry["active"]              = True
+    if data.get("_td_fetched"):
+        entry["td_fetched_date"] = data["_td_fetched"]
 
     # Índice existente por fecha
     existing_by_date: dict[str, dict] = {
@@ -1600,7 +1658,7 @@ def process_ticker(ticker_config, thresholds: dict, role: str, portfolio_state: 
         return
     portfolio_state.get("fetch_failures", {}).pop(data["ticker"], None)
 
-    enrich_with_technical_indicators(data)
+    enrich_with_technical_indicators(data, swing_history)
     data["ema_swing"] = evaluate_ema_swing_strategy(data)
     data["triggers"]  = evaluate_triggers(data, thresholds)
 
@@ -1613,7 +1671,7 @@ def process_ticker(ticker_config, thresholds: dict, role: str, portfolio_state: 
           f"EMA20={data['ema20']}, score={( data['ema_swing'] or {}).get('score')}, "
           f"triggers={len(data['triggers'])}")
 
-    state_entry = {k: v for k, v in data.items() if k not in ("triggers", "_closes", "_highs", "_lows", "_rows")}
+    state_entry = {k: v for k, v in data.items() if k not in ("triggers", "_closes", "_highs", "_lows", "_rows", "_quote", "_td_fetched")}
     state_entry["role"] = "portfolio" if role == "posición" else "watchlist"
     portfolio_state["tickers"][ticker] = state_entry
     use_claude = portfolio_state.get("use_claude", True)
