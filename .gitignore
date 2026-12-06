@@ -1,0 +1,27 @@
+# Datos reales — nunca en el repo público
+portfolio.json
+portfolio_state.json
+fundamentals.json
+fundamentals_state.json
+coverage_report.json
+alerts_log.json
+analysis_log.json
+fundamental_analysis_log.json
+digest_state.json
+callback_updates.json
+swing_history.json
+portfolio_history.json
+transactions.json
+isin_map.json
+portfolio.proposed.json
+
+# Credenciales
+.env
+*.env
+
+# Python cache
+__pycache__/
+*.pyc
+*.pyo
+.venv/
+venv/
