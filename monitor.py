@@ -21,6 +21,8 @@ PORTFOLIO_FILE = "portfolio.json"
 STATE_FILE = "portfolio_state.json"
 ALERTS_LOG_FILE = "alerts_log.json"
 SWING_HISTORY_FILE = "swing_history.json"
+PORTFOLIO_HISTORY_FILE = "portfolio_history.json"
+MAX_PORTFOLIO_HISTORY_DAYS = 1500
 MAX_ALERTS_LOG = 200
 MAX_SWING_HISTORY_DAYS = 250
 NEWS_LOOKBACK_HOURS = 24
@@ -1871,6 +1873,67 @@ Responde en español. Sé directo y concreto."""
     print(f"[BRIEFING] Sent. Articles analyzed: {len(articles)}")
 
 
+def _to_eur(amount: float, currency: str | None, fx_cache: dict) -> float | None:
+    """Convierte un importe a EUR usando la caché de divisas (consulta una vez por divisa)."""
+    if not currency or currency == "EUR":
+        return amount
+    pair = f"{currency}/EUR"
+    if pair not in fx_cache:
+        time.sleep(8)
+        fx_cache[pair] = get_fx_rate(currency, "EUR")
+    rate = fx_cache.get(pair)
+    return amount * rate if rate else None
+
+
+def update_portfolio_history(history: dict, portfolio_state: dict, fx_cache: dict) -> None:
+    """Guarda/actualiza la foto de hoy (fecha de Madrid): valor y coste de la cartera en EUR.
+
+    Se sobrescribe la entrada del día en cada ejecución, de modo que la última del día
+    queda como valor de cierre. Si falta algún precio, la posición se omite y se anota.
+    """
+    from zoneinfo import ZoneInfo
+    today = datetime.now(ZoneInfo("Europe/Madrid")).strftime("%Y-%m-%d")
+
+    positions: dict = {}
+    total_value = 0.0
+    total_cost = 0.0
+    missing: list[str] = []
+    for ticker, t in (portfolio_state.get("tickers") or {}).items():
+        if t.get("role") != "portfolio" or not t.get("shares"):
+            continue
+        pc = t.get("purchase_currency") or t.get("currency")
+        price = t.get("current_in_purchase_currency") or t.get("current")
+        cost_unit = t.get("purchase_price")
+        value = _to_eur(price * t["shares"], pc, fx_cache) if price else None
+        cost = _to_eur(cost_unit * t["shares"], pc, fx_cache) if cost_unit else None
+        if value is None:
+            missing.append(ticker)
+            continue
+        positions[ticker] = {"value": round(value, 2), "cost": round(cost, 2) if cost is not None else None}
+        total_value += value
+        total_cost += cost or 0.0
+
+    if not positions:
+        return
+
+    entry = {
+        "date": today,
+        "value_eur": round(total_value, 2),
+        "cost_eur": round(total_cost, 2),
+        "positions": positions,
+        "missing": missing,
+    }
+    days = history.setdefault("days", [])
+    if days and days[-1].get("date") == today:
+        days[-1] = entry
+    else:
+        days.append(entry)
+    if len(days) > MAX_PORTFOLIO_HISTORY_DAYS:
+        del days[:-MAX_PORTFOLIO_HISTORY_DAYS]
+    history["version"] = 1
+    history["last_update"] = datetime.now(timezone.utc).isoformat()
+
+
 def main() -> None:
     now_utc = datetime.now(timezone.utc)
     print(f"[RUN] {now_utc.isoformat()}")
@@ -1880,6 +1943,7 @@ def main() -> None:
     alerts_log = load_json(ALERTS_LOG_FILE, [])
     prev_state = load_json(STATE_FILE, {})
     swing_history = load_json(SWING_HISTORY_FILE, {"version": 1, "last_update": None, "tickers": {}})
+    portfolio_history = load_json(PORTFOLIO_HISTORY_FILE, {"version": 1, "last_update": None, "days": []})
 
     portfolio_state = {
         "last_update": now_utc.isoformat(),
@@ -1939,7 +2003,13 @@ def main() -> None:
 
     mark_inactive_swing_history_tickers(swing_history, active_tickers)
 
+    try:
+        update_portfolio_history(portfolio_history, portfolio_state, fx_cache)
+    except Exception as e:  # el histórico nunca debe tumbar el monitor
+        print(f"[WARN] portfolio_history not updated: {e}")
+
     save_json(STATE_FILE, portfolio_state)
+    save_json(PORTFOLIO_HISTORY_FILE, portfolio_history)
     save_json(ALERTS_LOG_FILE, alerts_log)
     save_json(SWING_HISTORY_FILE, swing_history)
     print(f"[DONE] State saved. Alerts logged: {len(alerts_log)}")
