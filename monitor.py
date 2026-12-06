@@ -1571,12 +1571,34 @@ Responde en español."""
     return "\n\n".join(significant) if significant else None
 
 
+def note_fetch_failure(ticker_config, portfolio_state: dict) -> None:
+    """Avisa por Telegram (máx. 1 vez al día por valor) si una posición de la cartera
+    no se puede descargar en 2 ejecuciones seguidas: suele ser un ticker mal escrito."""
+    sym = ticker_config if isinstance(ticker_config, str) else ticker_config.get("ticker", "?")
+    failures = portfolio_state.setdefault("fetch_failures", {})
+    entry = failures.setdefault(sym, {"count": 0, "last_alert": None})
+    entry["count"] += 1
+    now = datetime.now(timezone.utc)
+    last = entry.get("last_alert")
+    due = last is None or (now - datetime.fromisoformat(last)).total_seconds() > 24 * 3600
+    if entry["count"] >= 2 and due:
+        hint = ("Los ETF europeos necesitan sufijo de bolsa (por ejemplo .MI, .DE, .PA o .AS)."
+                if "." not in sym else "Comprueba que el ticker existe en Yahoo Finance.")
+        msg = (f"⚠️ *Sin precio para {sym}* (posición de cartera)\n"
+               f"No se puede descargar su cotización desde hace {entry['count']} ejecuciones.\n{hint}")
+        if send_telegram(msg):
+            entry["last_alert"] = now.isoformat()
+
+
 def process_ticker(ticker_config, thresholds: dict, role: str, portfolio_state: dict,
                    alerts_log: list, fx_cache: dict,
                    swing_history: dict | None = None) -> None:
     data = get_ticker_data(ticker_config, thresholds, fx_cache)
     if data is None:
+        if role == "posición":
+            note_fetch_failure(ticker_config, portfolio_state)
         return
+    portfolio_state.get("fetch_failures", {}).pop(data["ticker"], None)
 
     enrich_with_technical_indicators(data)
     data["ema_swing"] = evaluate_ema_swing_strategy(data)
@@ -1970,6 +1992,7 @@ def main() -> None:
         "urgent_news_seen":      prev_state.get("urgent_news_seen", []),
         "last_urgent_news_check": prev_state.get("last_urgent_news_check"),
         "last_update_id":        prev_state.get("last_update_id", 0),
+        "fetch_failures":        prev_state.get("fetch_failures", {}),
         # Estado persistente — EMA (imprescindible para anti-spam entre ejecuciones)
         "ema_swing_last":  prev_state.get("ema_swing_last", {}),
         "last_ema_alerts": prev_state.get("last_ema_alerts", {}),
