@@ -2017,7 +2017,14 @@ def main() -> None:
                        swing_history=swing_history)
         time.sleep(8)
 
+    portfolio_syms = {(i["ticker"] if isinstance(i, dict) else i) for i in config.get("portfolio", [])}
     for item in config.get("watchlist", []):
+        sym = item["ticker"] if isinstance(item, dict) else item
+        if sym in portfolio_syms:
+            # Ya procesado como posición: si se repitiera, el rol pasaría a "seguimiento"
+            # y desaparecería de la pestaña Cartera.
+            print(f"[SKIP] {sym}: ya está en la cartera, no se procesa como seguimiento")
+            continue
         process_ticker(item, thresholds, "seguimiento", portfolio_state, alerts_log, fx_cache,
                        swing_history=swing_history)
         time.sleep(8)
