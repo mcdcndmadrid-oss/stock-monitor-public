@@ -57,6 +57,8 @@ jobs:
           cp private-data/alerts_log.json      . 2>/dev/null || echo "WARN: alerts_log.json no encontrado"
           cp private-data/swing_history.json   . 2>/dev/null || echo "WARN: swing_history.json no encontrado"
           cp private-data/portfolio_history.json . 2>/dev/null || echo "WARN: portfolio_history.json no encontrado (se creará)"
+          cp private-data/plans.json           . 2>/dev/null || echo "INFO: plans.json no encontrado (sin planes)"
+          cp private-data/signal_stats.json    . 2>/dev/null || echo "INFO: signal_stats.json no encontrado (se creará)"
 
       - name: Run monitor
         env:
@@ -73,13 +75,14 @@ jobs:
           cp alerts_log.json      private-data/ 2>/dev/null || true
           cp swing_history.json   private-data/ 2>/dev/null || true
           cp portfolio_history.json private-data/ 2>/dev/null || true
+          cp signal_stats.json    private-data/ 2>/dev/null || true
 
       - name: Commit to private data repo
         working-directory: private-data
         run: |
           git config user.name  "github-actions[bot]"
           git config user.email "github-actions[bot]@users.noreply.github.com"
-          git add portfolio_state.json alerts_log.json swing_history.json portfolio_history.json 2>/dev/null || true
+          git add portfolio_state.json alerts_log.json swing_history.json portfolio_history.json signal_stats.json 2>/dev/null || true
           if git diff --staged --quiet; then
             echo "No state changes to commit"
           else
